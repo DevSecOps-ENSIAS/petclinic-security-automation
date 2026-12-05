@@ -1,321 +1,341 @@
-# Distributed version of the Spring PetClinic Sample Application built with Spring Cloud and Spring AI
+<a id="haut"></a>
 
-[![Build Status](https://github.com/spring-petclinic/spring-petclinic-microservices/actions/workflows/maven-build.yml/badge.svg)](https://github.com/spring-petclinic/spring-petclinic-microservices/actions/workflows/maven-build.yml)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+<div align="center">
 
-This project demonstrates how to split the classic Spring PetClinic sample application into **[microservices](http://www.martinfowler.com/articles/microservices.html)**, with a **Vue.js frontend** and a Spring AI-powered chatbot.
-To achieve that goal, it relies on Spring Boot, **Spring Cloud Gateway**, **Spring Cloud Circuit Breaker** with Resilience4j, **Spring Cloud Config**, Micrometer Tracing with Zipkin, Prometheus and Grafana for monitoring, 
-Spring Boot Admin, Chaos Monkey for Spring Boot,  and the Eureka Service Discovery from the [Spring Cloud Netflix](https://github.com/spring-cloud/spring-cloud-netflix) technology stack.
+<h1>Sécurisation des communications entre microservices</h1>
 
-[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/spring-petclinic/spring-petclinic-microservices)
+<p>
+  Une application PetClinic où chaque service vérifie qui l'appelle et avec quels droits (Zero Trust).<br>
+  Projet DevSecOps, Ingénierie des Systèmes Sécurisés (ENSIAS, 2026-2027)<br><br>
+  <a href="docs/preuves"><strong>Explorer les preuves »</strong></a>
+</p>
 
-[![Open in Codeanywhere](https://codeanywhere.com/img/open-in-codeanywhere-btn.svg)](https://app.codeanywhere.com/#https://github.com/spring-petclinic/spring-petclinic-microservices)
+</div>
 
-## Périmètre du projet : 3 microservices
+<details>
+  <summary>Sommaire</summary>
+  <ol>
+    <li><a href="#a-propos">À propos du projet</a>
+      <ul>
+        <li><a href="#objectif">L'objectif de sécurité</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#technologies">Construit avec</a></li>
+      </ul>
+    </li>
+    <li><a href="#demarrage">Démarrage</a></li>
+    <li><a href="#utilisation">Utilisation</a></li>
+    <li><a href="#pipeline">Pipeline DevSecOps</a></li>
+    <li><a href="#arborescence">Arborescence</a></li>
+    <li><a href="#avancement">Feuille de route</a></li>
+    <li><a href="#limites">Limites</a></li>
+    <li><a href="#equipe">Équipe</a></li>
+    <li><a href="#remerciements">Remerciements</a></li>
+  </ol>
+</details>
 
-Ce dépôt est une version réduite du PetClinic Microservices, utilisée comme support du projet DevSecOps
-« sécurité de la communication entre microservices ». Le périmètre métier est volontairement limité à
-**3 microservices** :
+<a id="a-propos"></a>
 
-| Service | Port (Docker) | Rôle |
+## À propos du projet
+
+Dans une architecture microservices, protéger la porte d'entrée ne suffit pas : un service joignable
+directement, ou un réseau interne compromis, permet de contourner la passerelle. Ce projet applique le
+principe **Zero Trust** : chaque microservice exige une preuve d'**identité** et de **droits** avant de répondre.
+
+Notre travail porte sur la **sécurité** et non sur le métier : l'application de départ est
+[Spring PetClinic Microservices](https://github.com/spring-petclinic/spring-petclinic-microservices)
+(voir les [remerciements](#remerciements)). Nous voulons pouvoir :
+
+- authentifier l'utilisateur et lui accorder des droits selon son rôle ;
+- authentifier le service appelant et refuser les appelants non autorisés ;
+- le démontrer avec un scénario où **3 microservices** collaborent pour une seule requête ;
+- contrôler le code et les dépendances automatiquement à chaque changement.
+
+<a id="objectif"></a>
+
+### L'objectif de sécurité
+
+**Problème** : dans l'application de départ, n'importe qui peut lire et modifier les données, y compris en
+appelant un service sans passer par la passerelle.
+
+| Besoin | Choix |
+|---|---|
+| Identité de l'utilisateur | OAuth 2.0 / OpenID Connect avec Keycloak |
+| Jeton porté entre services | JWT signé, validé par la passerelle **et** par chaque service |
+| Identité du service appelant | mTLS avec une autorité de certification du projet (OpenSSL) |
+| Autorisation de l'utilisateur | RBAC : rôles `viewer` (lecture) et `staff` (lecture et écriture) |
+| Autorisation du service | liste blanche sur le CN du certificat client (`api-gateway`) |
+
+**Avant / après**
+
+| Domaine | Avant | Après |
 |---|---|---|
-| `customers-service` | 8081 | propriétaires et animaux |
-| `vets-service` | 8083 | vétérinaires |
-| `visits-service` | 8082 | visites |
+| Authentification | aucune | JWT Keycloak obligatoire sur `/api/**` |
+| Transport passerelle → services | HTTP en clair | mTLS (profil `tls`) |
+| Appel direct à un service | accepté | jeton exigé, et certificat autorisé en mTLS |
+| Actuator | tous les endpoints exposés | `health` et `info` seulement |
+| Annuaire Eureka | ouvert | authentification HTTP Basic |
+| Nouvelle tentative (`Retry`) | `POST` rejoué | `GET` seulement |
+| Conteneur | exécuté en `root` | utilisateur non-root |
+| Écriture d'une visite | entité liée à la requête (*mass assignment*) | DTO dédié |
 
-Deux services d'infrastructure sont conservés car ils portent la communication inter-services :
-`discovery-server` (annuaire Eureka, 8761) et `api-gateway` (point d'entrée unique, 8080, routage `lb://`
-+ CircuitBreaker/Retry).
+L'« avant », observé sur notre état initial (le service répond sans passer par la passerelle) :
 
-Trois modules du dépôt d'origine ont été **sortis du build** (les sources restent sur le disque, ils ne sont
-plus dans `<modules>` du `pom.xml` racine ni dans `docker-compose.yml`) :
+<div align="center">
+  <img src="docs/preuves/p02-menace/03-contournement-gateway.png" width="500" alt="Avant : le service customers répond directement, sans aucune authentification">
+</div>
 
-* `config-server` : la configuration est désormais embarquée dans chaque `application.yml` du service
-  (port, Eureka, datasource HSQLDB, endpoints Actuator, tracing Zipkin).
-* `genai-service` : dépend d'une clé `OPENAI_API_KEY`, réponses non déterministes ; hors du sujet
-  « communication entre microservices ». La route `/api/genai/**` et le composant `ChatBox` du front ont été retirés.
-* `admin-server` : expose Jolokia (pont JMX distant) et Chaos Monkey.
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
 
-## Starting services locally without Docker
+<a id="architecture"></a>
 
-Every microservice is a Spring Boot application and can be started locally using IDE or `../mvnw spring-boot:run` command.
-Please note that the Discovery Server must be started before any other application (Customers, Vets, Visits and API).
-Startup of Tracing server, Grafana and Prometheus is optional.
-Each business service listens on a random port by default; set `SERVER_PORT` to pin it (for example `SERVER_PORT=8081`).
-If everything goes well, you can access the following services at given location:
-* Discovery Server - http://localhost:8761
-* Vue.js frontend (API Gateway) - http://localhost:8080
-* Customers, Vets and Visits Services - random port, check Eureka Dashboard 
-* Tracing Server (Zipkin) - http://localhost:9411/zipkin/ (we use [openzipkin](https://github.com/openzipkin/zipkin/tree/main/zipkin-server))
-* Grafana Dashboards - http://localhost:3030
-* Prometheus - http://localhost:9091
+### Architecture
 
-## Starting services locally with docker-compose
-In order to start entire infrastructure using Docker, you have to build images by executing
-``bash
-./mvnw clean install -P buildDocker
-``
-This requires `Docker` or `Docker desktop` to be installed and running.
+```mermaid
+flowchart TB
+    client([Client curl / Postman])
+    kc[Keycloak :8180<br/>jetons OIDC]
+    gw[api-gateway :8080<br/>JWT + RBAC]
+    eureka[(discovery-server :8761<br/>HTTP Basic)]
 
-Alternatively you can also build all the images on `Podman`, which requires Podman or Podman Desktop to be installed and running.
+    subgraph services[Chaque service : mTLS + CN autorisé + JWT + RBAC]
+        c[customers-service :8081]
+        v[visits-service :8082]
+        t[vets-service :8083]
+    end
+
+    client -->|1. demande un jeton| kc
+    client -->|2. requête + jeton| gw
+    gw -.->|clés publiques| kc
+    gw -->|3. mTLS + jeton relayé| c
+    gw -->|mTLS + jeton relayé| v
+    gw -->|mTLS + jeton relayé| t
+    services -.->|enregistrement| eureka
+    gw -.->|découverte| eureka
+```
+
+**Ce que vérifie un service avant de répondre** (profil `tls`) :
+
+```mermaid
+flowchart LR
+    a[Appel entrant] --> b{Certificat client<br/>signé par notre CA ?}
+    b -->|non| x[Connexion TLS refusée]
+    b -->|oui| c{CN dans la<br/>liste blanche ?}
+    c -->|non| y[403]
+    c -->|oui| d{JWT valide ?}
+    d -->|non| z[401]
+    d -->|oui| e{Rôle suffisant ?}
+    e -->|non| f[403]
+    e -->|oui| g[Réponse du service]
+```
+
+**Scénario de démonstration** : `GET /api/gateway/owners/{id}/dossier` rassemble le propriétaire et ses
+animaux (`customers`), les visites (`visits`) et les vétérinaires (`vets`).
+
+<div align="center">
+  <img src="docs/preuves/p07-dossier/05-sequence.png" width="800" alt="Diagramme de séquence du dossier propriétaire">
+</div>
+
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
+
+<a id="technologies"></a>
+
+### Construit avec
+
+![Java](https://img.shields.io/badge/Java_17-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring_Boot-6DB33F?style=for-the-badge&logo=springboot&logoColor=white)
+![Spring Security](https://img.shields.io/badge/Spring_Security-6DB33F?style=for-the-badge&logo=springsecurity&logoColor=white)
+![Spring Cloud](https://img.shields.io/badge/Spring_Cloud-6DB33F?style=for-the-badge&logo=spring&logoColor=white)
+![Keycloak](https://img.shields.io/badge/Keycloak-4D4D4D?style=for-the-badge&logo=keycloak&logoColor=white)
+![JWT](https://img.shields.io/badge/JWT-000000?style=for-the-badge&logo=jsonwebtokens&logoColor=white)
+![OpenSSL](https://img.shields.io/badge/OpenSSL-721412?style=for-the-badge&logo=openssl&logoColor=white)
+![Maven](https://img.shields.io/badge/Maven-C71A36?style=for-the-badge&logo=apachemaven&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)
+![SonarCloud](https://img.shields.io/badge/SonarCloud-F3702A?style=for-the-badge&logo=sonarcloud&logoColor=white)
+
+Aussi : JUnit, JaCoCo, CycloneDX (SBOM) et Dependabot.
+
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
+
+<a id="demarrage"></a>
+
+## Démarrage
+
+### Prérequis
+
+Git Bash (Windows), Linux ou macOS, avec `git`, un JDK 17 ou 21, Docker (pour Keycloak), `openssl`,
+`keytool` et `curl`.
+
+### Installation
+
 ```bash
-./mvnw clean install -PbuildDocker -Dcontainer.executable=podman
+git clone https://github.com/DevSecOps-ENSIAS/petclinic-security-automation.git
+cd petclinic-security-automation
+./mvnw -B clean package
+docker compose -f docker-compose.security.yml up -d    # Keycloak sur le port 8180
 ```
-By default, the Docker OCI image is build for an `linux/amd64` platform.
-For other architectures, you could change it by using the `-Dcontainer.platform` maven command line argument.
-For instance, if you target container images for an Apple M2, you could use the command line with the `linux/arm64` architecture:
+
+### Lancement avec mTLS
+
 ```bash
-./mvnw clean install -P buildDocker -Dcontainer.platform="linux/arm64"
+export PKI_PASS='un-mot-de-passe-local'    # ne jamais le committer
+./scripts/pki/generate.sh                  # CA et certificats dans secrets/
+./scripts/dev-start.sh tls                 # annuaire, 3 services, passerelle
 ```
 
-Once images are ready, you can start them with a single command
-`docker compose up` or `podman-compose up`. 
+Sans mTLS (JWT et RBAC seulement) : `./scripts/dev-start.sh`.
 
-Containers startup order is coordinated with the `service_healthy` condition of the Docker Compose [depends-on](https://github.com/compose-spec/compose-spec/blob/main/spec.md#depends_on) expression 
-and the [healthcheck](https://github.com/compose-spec/compose-spec/blob/main/spec.md#healthcheck) of the service containers. 
-After starting services, it takes a while for API Gateway to be in sync with service registry,
-so don't be scared of initial Spring Cloud Gateway timeouts. You can track services availability using Eureka dashboard
-available by default at http://localhost:8761.
+> Le fichier `docker-compose.yml` vient du projet d'origine et utilise ses images publiques : il ne
+> contient **pas** nos protections. Pour la version sécurisée, utiliser les commandes ci-dessus.
 
-The `main` branch uses an Eclipse Temurin with Java 17 as Docker base image.
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
 
-*NOTE: Under MacOSX or Windows, make sure that the Docker VM has enough memory to run the microservices. The default settings
-are usually not enough and make the `docker-compose up` painfully slow.*
+<a id="utilisation"></a>
 
+## Utilisation
 
-## Starting services locally with docker-compose and Java
-If you experience issues with running the system via docker-compose you can try running the `./scripts/run_all.sh` script that will start the infrastructure 
-services via `docker compose` and all the Java based applications via standard `nohup java -jar ...` command.
-The logs will be available under `${ROOT}/target/nameoftheapp.log`.
+**Commande unique de contrôle** (jetons, RBAC, dossier, durcissement, mTLS) :
 
-By default the applications are started without the `chaos-monkey` profile. Pass the optional `--chaos-monkey` flag to enable it and interact with Spring Boot Chaos Monkey:
 ```bash
-./scripts/run_all.sh --chaos-monkey
+./scripts/security-smoke.sh
 ```
-You can check out the [README](scripts/chaos/README.md) for more information about how to use the `./scripts/chaos/call_chaos.sh` helper script to enable assaults.
 
-Use `./scripts/stop_all.sh` to stop all the Java applications and the docker-compose infrastructure containers started by `run_all.sh`.
+Comptes de démonstration (mode développement uniquement) :
 
-## Understanding the Spring Petclinic application
+| Utilisateur | Mot de passe | Rôle |
+|---|---|---|
+| `alice` | `alice-pass` | `staff` |
+| `bob` | `bob-pass` | `viewer` |
+| `carol` | `carol-pass` | aucun |
 
-[See the presentation of the Spring Petclinic Framework version](http://fr.slideshare.net/AntoineRey/spring-framework-petclinic-sample-application)
+Obtenir un jeton puis appeler le scénario :
 
-[A blog post introducing the Spring Petclinic Microsevices](http://javaetmoi.com/2018/10/architecture-microservices-avec-spring-cloud/) (french language)
-
-You can then access petclinic here: http://localhost:8080/
-
-## Microservices Overview
-
-This project consists of three business microservices plus two infrastructure services:
-- **Customers Service**: Manages customer data.
-- **Vets Service**: Handles information about veterinarians.
-- **Visits Service**: Manages pet visit records.
-- **API Gateway**: Routes client requests to the appropriate services.
-- **Discovery Server**: Eureka-based service registry.
-
-Each service has its own specific role and communicates via REST APIs.
-
-The GenAI, Config and Admin services of the upstream project are not part of this build;
-see « Périmètre du projet : 3 microservices » above.
-
-
-![Spring Petclinic Microservices screenshot](docs/application-screenshot.png)
-
-
-**Architecture diagram of the Spring Petclinic Microservices**
-
-![Spring Petclinic Microservices architecture](docs/microservices-architecture-diagram.jpg)
-
-## Integrating the Spring AI Chatbot
-
-> **Hors périmètre** : le module `spring-petclinic-genai-service` est exclu du build (voir « Périmètre du projet :
-> 3 microservices »). Cette section est conservée pour mémoire ; la route `/api/genai/**` n'existe plus.
-
-Spring Petclinic integrates a Chatbot that allows you to interact with the application in a natural language. Here are some examples of what you could ask:
-
-1. Please list the owners that come to the clinic.
-2. Are there any vets that specialize in surgery?
-3. Is there an owner named Betty?
-4. Which owners have dogs?
-5. Add a dog for Betty. Its name is Moopsie.
-6. Create a new owner.
-
-![Screenshot of the chat dialog](docs/spring-ai.png)
-
-This `spring-petclinic-genai-service` microservice currently supports **OpenAI** (default) or **Azure's OpenAI** as the LLM provider.
-In order to start the microservice, perform the following steps:
-
-1. Decide which provider you want to use. By default, the `spring-ai-starter-model-openai` dependency is enabled. 
-   You can change it to `spring-ai-starter-model-azure-openai`in the `pom.xml`.
-2. Create an OpenAI API key or an Azure OpenAI resource in your Azure Portal.
-   Refer to the [OpenAI's quickstart](https://platform.openai.com/docs/quickstart) or [Azure's documentation](https://learn.microsoft.com/en-us/azure/ai-services/openai/) for further information on how to obtain these.
-   You only need to populate the provider you're using - either openai, or azure-openai.
-   If you don't have your own OpenAI API key, don't worry!
-   You can temporarily use the `demo` key, which OpenAI provides free of charge for demonstration purposes.
-   This `demo` key has a quota, is limited to the `gpt-4o-mini` model, and is intended solely for demonstration use.
-   With your own OpenAI account, you can test the `gpt-4o` model by modifying the `deployment-name` property of the `application.yml` file.
-3. Export your API keys and endpoint as environment variables:
-    * either OpenAI:
-    ```bash
-    export OPENAI_API_KEY="your_api_key_here"
-    ```
-    * or Azure OpenAI:
-    ```bash
-    export AZURE_OPENAI_ENDPOINT="https://your_resource.openai.azure.com"
-    export AZURE_OPENAI_KEY="your_api_key_here"
-    ```
-
-## In case you find a bug/suggested improvement for Spring Petclinic Microservices
-
-Our issue tracker is available here: https://github.com/spring-petclinic/spring-petclinic-microservices/issues
-
-## Database configuration
-
-In its default configuration, Petclinic uses an in-memory database (HSQLDB) which gets populated at startup with data.
-A similar setup is provided for MySql in case a persistent database configuration is needed.
-Dependency for Connector/J, the MySQL JDBC driver is already included in the `pom.xml` files.
-
-### Start a MySql database
-
-You may start a MySql database with docker:
-
-```
-docker run -e MYSQL_ROOT_PASSWORD=petclinic -e MYSQL_DATABASE=petclinic -p 3306:3306 mysql:8.4.5
-```
-or download and install the MySQL database (e.g., MySQL Community Server 8.4.5 LTS), which can be found here: https://dev.mysql.com/downloads/
-
-### Use the Spring 'mysql' profile
-
-To use a MySQL database, you have to start 3 microservices (`visits-service`, `customers-service` and `vets-services`)
-with the `mysql` Spring profile. Add the `--spring.profiles.active=mysql` as program argument.
-
-By default, at startup, database schema will be created and data will be populated.
-You may also manually create the PetClinic database and data by executing the `"db/mysql/{schema,data}.sql"` scripts of each 3 microservices. 
-In the `application.yml` of the [Configuration repository], set the `initialization-mode` to `never`.
-
-If you are running the microservices with Docker, you have to add the `mysql` profile into the [Dockerfile](docker/Dockerfile):
-```
-ENV SPRING_PROFILES_ACTIVE docker,mysql
-```
-In the `mysql section` of the `application.yml` from the [Configuration repository], you have to change 
-the host and port of your MySQL JDBC connection string. 
-
-## Custom metrics monitoring
-
-Grafana and Prometheus are included in the `docker-compose.yml` configuration, and the public facing applications
-have been instrumented with [MicroMeter](https://micrometer.io) to collect JVM and custom business metrics.
-
-A JMeter load testing script is available to stress the application and generate metrics: [petclinic_test_plan.jmx](spring-petclinic-api-gateway/src/test/jmeter/petclinic_test_plan.jmx)
-
-![Grafana metrics dashboard](docs/grafana-custom-metrics-dashboard.png)
-
-### Using Prometheus
-
-* Prometheus can be accessed from your local machine at http://localhost:9091
-
-### Using Grafana with Prometheus
-
-* An anonymous access and a Prometheus datasource are setup.
-* A `Spring Petclinic Metrics` Dashboard is available at the URL http://localhost:3030/d/69JXeR0iw/spring-petclinic-metrics.
-You will find the JSON configuration file here: [docker/grafana/dashboards/grafana-petclinic-dashboard.json]().
-* You may create your own dashboard or import the [Micrometer/SpringBoot dashboard](https://grafana.com/dashboards/4701) via the Import Dashboard menu item.
-The id for this dashboard is `4701`.
-
-### Custom metrics
-Spring Boot registers a lot number of core metrics: JVM, CPU, Tomcat, Logback... 
-The Spring Boot auto-configuration enables the instrumentation of requests handled by Spring MVC.
-All those three REST controllers `OwnerResource`, `PetResource` and `VisitResource` have been instrumented by the `@Timed` Micrometer annotation at class level.
-
-* `customers-service` application has the following custom metrics enabled:
-  * @Timed: `petclinic.owner`
-  * @Timed: `petclinic.pet`
-* `visits-service` application has the following custom metrics enabled:
-  * @Timed: `petclinic.visit`
-
-## Looking for something in particular?
-
-| Spring Cloud components         | Resources  |
-|---------------------------------|------------|
-| Configuration server            | [Config server properties](spring-petclinic-config-server/src/main/resources/application.yml) and [Configuration repository] |
-| Service Discovery               | [Eureka server](spring-petclinic-discovery-server) and [Service discovery client](spring-petclinic-vets-service/src/main/java/org/springframework/samples/petclinic/vets/VetsServiceApplication.java) |
-| API Gateway                     | [Spring Cloud Gateway starter](spring-petclinic-api-gateway/pom.xml) and [Routing configuration](/spring-petclinic-api-gateway/src/main/resources/application.yml) |
-| Docker Compose                  | [Spring Boot with Docker guide](https://spring.io/guides/gs/spring-boot-docker/) and [docker-compose file](docker-compose.yml) |
-| Circuit Breaker                 | [Resilience4j fallback method](spring-petclinic-api-gateway/src/main/java/org/springframework/samples/petclinic/api/boundary/web/ApiGatewayController.java)  |
-| Grafana / Prometheus Monitoring | [Micrometer implementation](https://micrometer.io/), [Spring Boot Actuator Production Ready Metrics] |
-
-| Front-end module   | Files                                                                                                                                                                                                 |
-|--------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Maven build        | [Maven dependencies for Vue, Vue Router, Bootstrap, DOMPurify, and Marked](spring-petclinic-api-gateway/pom.xml). Maven packages the frontend; no Node.js, NPM, or maven-frontend-plugin is required. |
-| Vue JS             | [Standalone Vue modules](spring-petclinic-api-gateway/src/main/resources/static/scripts/main.js) use runtime templates and native browser imports in no-build mode.                                    |
-| Vue Router         | [Client-side routes](spring-petclinic-api-gateway/src/main/resources/static/scripts/router.js) use browser history for all application screens.                                                        |
-| Static entry point | [HTML host page](spring-petclinic-api-gateway/src/main/resources/static/index.html) mounts the Vue application and loads local WebJar assets.                                                         |
-
-## Pushing to a Docker registry
-
-Docker images for `linux/amd64` and `linux/arm64` platforms have been published into DockerHub 
-in the [springcommunity](https://hub.docker.com/u/springcommunity) organization.
-You can pull an image:
 ```bash
-docker pull springcommunity/spring-petclinic-config-server
-```
-You may prefer to build then push images to your own Docker registry.
+TOKEN=$(curl -s -X POST http://localhost:8180/realms/petclinic/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=petclinic-cli -d username=alice -d password=alice-pass \
+  | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
 
-### Choose your Docker registry
-
-You need to define your target Docker registry.
-Make sure you're already logged in by running `docker login <endpoint>` or `docker login` if you're just targeting Docker hub.
-
-Setup the `REPOSITORY_PREFIX` env variable to target your Docker registry.
-If you're targeting Docker hub, simple provide your username, for example:
-```bash
-export REPOSITORY_PREFIX=springcommunity
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/gateway/owners/1/dossier
 ```
 
-For other Docker registries, provide the full URL to your repository, for example:
-```bash
-export REPOSITORY_PREFIX=harbor.myregistry.com/petclinic
+Résultats attendus via la passerelle :
+
+| Requête | Sans jeton | `carol` | `bob` | `alice` |
+|---|---|---|---|---|
+| `GET /api/**` | 401 | 403 | 200 | 200 |
+| `POST`, `PUT`, `DELETE /api/**` | 401 | 403 | 403 | autorisé |
+
+Résultats attendus en appel direct à un service (profil `tls`) :
+
+| Appel | Résultat |
+|---|---|
+| sans certificat client | connexion refusée |
+| certificat `api-gateway`, sans jeton | 401 |
+| certificat `api-gateway` + jeton d'`alice` | 200 |
+| certificat `rogue-client` + jeton d'`alice` | 403 |
+
+La matrice des droits, vérifiée avec `curl` :
+
+<div align="center">
+  <img src="docs/preuves/p05-jwt-rbac/01-matrice.png" width="700" alt="Réponses 401, 403, 200, 403 et 201 selon le jeton">
+</div>
+
+Arrêt : `./scripts/dev-stop.sh` (sous Windows, ce script arrête **tous** les processus Java).
+
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
+
+<a id="pipeline"></a>
+
+## Pipeline DevSecOps
+
+À chaque `push` ou *pull request* sur `main` et `dev` ([workflow](.github/workflows/deploy.yml)) :
+
+```mermaid
+flowchart LR
+    a[Push / PR] --> b[Build et tests<br/>JDK 17 et 21]
+    b --> c[Couverture JaCoCo<br/>+ SBOM CycloneDX]
+    c --> d[SonarCloud<br/>Quality Gate]
+    d --> e[Semgrep<br/>SAST]
+    e --> f[Trivy<br/>dépendances, secrets, config]
 ```
 
-To push Docker image for the `linux/amd64` and the `linux/arm64` platform to your own registry, please use the command line:
-```bash
-mvn clean install -Dmaven.test.skip -P buildDocker -Ddocker.image.prefix=${REPOSITORY_PREFIX} -Dcontainer.build.extraarg="--push" -Dcontainer.platform="linux/amd64,linux/arm64"
-```
+SonarCloud, Semgrep et Trivy (vulnérabilités critiques corrigeables) sont **bloquants** ; ces trois analyses
+tournent sur JDK 21. Les actions GitHub sont épinglées par SHA et Dependabot propose les mises à jour.
 
-The `scripts/pushImages.sh` and `scripts/tagImages.sh` shell scripts could also be used once you build your image with the `buildDocker` maven profile.
-The `scripts/tagImages.sh` requires to declare the `VERSION` env variable.
+<div align="center">
+  <img src="docs/preuves/bonus-ci/02-run-actions.png" width="800" alt="Exécution GitHub Actions réussie sur JDK 17 et 21">
+</div>
 
-## Compiling the CSS
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
 
-There is a `petclinic.css` in `spring-petclinic-api-gateway/src/main/resources/static/css`.
-It was generated from the `petclinic.scss` source, combined with the [Bootstrap](https://getbootstrap.com/) library.
-If you make changes to the `scss`, or upgrade Bootstrap, you will need to re-compile the CSS resources
-using the Maven profile `css` of the `spring-petclinic-api-gateway`module.
-```bash
-cd spring-petclinic-api-gateway
-mvn generate-resources -P css
-```
+<a id="arborescence"></a>
 
-## Interesting Spring Petclinic forks
+## Arborescence
 
-The Spring Petclinic `main` branch in the main [spring-projects](https://github.com/spring-projects/spring-petclinic)
-GitHub org is the "canonical" implementation, currently based on Spring Boot and Thymeleaf.
+| Dossier | Contenu |
+|---|---|
+| `spring-petclinic-security/` | **notre module** : rôles Keycloak, règles RBAC, identité du service |
+| `spring-petclinic-api-gateway/` | passerelle : JWT, client mTLS, scénario « dossier » |
+| `spring-petclinic-customers-service/` | propriétaires et animaux |
+| `spring-petclinic-visits-service/` | visites |
+| `spring-petclinic-vets-service/` | vétérinaires |
+| `spring-petclinic-discovery-server/` | annuaire Eureka protégé |
+| `keycloak/` | realm importé automatiquement |
+| `scripts/` | PKI, démarrage, arrêt, contrôle de sécurité |
+| `.github/` | CI et Dependabot |
+| `docs/preuves/` | captures par phase |
+| `rapport/` | notes du rapport |
 
-This [spring-petclinic-microservices](https://github.com/spring-petclinic/spring-petclinic-microservices/) project is one of the [several forks](https://spring-petclinic.github.io/docs/forks.html) 
-hosted in a special GitHub org: [spring-petclinic](https://github.com/spring-petclinic).
-If you have a special interest in a different technology stack
-that could be used to implement the Pet Clinic then please join the community there.
+Les dossiers `config-server`, `genai-service` et `admin-server` du projet d'origine sont conservés sur le
+disque mais **exclus du build**.
 
+<a id="avancement"></a>
 
-## Contributing
+## Feuille de route
 
-The [issue tracker](https://github.com/spring-petclinic/spring-petclinic-microservices/issues) is the preferred channel for bug reports, features requests and submitting pull requests.
+- [x] Modèle de menace (STRIDE, DREAD)
+- [x] CI, qualité et sécurité de la chaîne logicielle
+- [x] PKI avec OpenSSL
+- [x] Keycloak (OIDC)
+- [x] JWT et RBAC dans la passerelle et les services
+- [x] TLS, mTLS et liste blanche des appelants
+- [x] Scénario « dossier » sur 3 microservices
+- [x] Durcissement (Actuator, Eureka, Retry)
+- [x] Tests de sécurité et script de contrôle
 
-For pull requests, editor preferences are available in the [editor config](.editorconfig) for easy use in common text editors. Read more and download plugins at <http://editorconfig.org>.
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
 
+<a id="limites"></a>
 
-[Configuration repository]: https://github.com/spring-petclinic/spring-petclinic-microservices-config
-[Spring Boot Actuator Production Ready Metrics]: https://docs.spring.io/spring-boot/docs/current/reference/html/production-ready-metrics.html
+## Limites
 
-## Supported by
+- Projet pédagogique, **pas prêt pour la production**.
+- Certificats d'une autorité locale, sans rotation automatique.
+- Keycloak en mode `start-dev` et mots de passe de démonstration.
+- Le mTLS couvre les appels vers les 3 services ; le client → passerelle et Eureka restent en HTTP en local.
+- Eureka utilise des identifiants statiques en HTTP Basic.
+- L'interface web n'a pas de connexion : elle ne peut plus lire les données protégées.
+- Grafana en accès anonyme (hors périmètre, non traité).
 
-[![JetBrains logo](https://resources.jetbrains.com/storage/products/company/brand/logos/jetbrains.svg)](https://jb.gg/OpenSourceSupport)
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
+
+<a id="equipe"></a>
+
+## Équipe
+
+<a href="https://github.com/atkoussama"><img src="https://github.com/atkoussama.png?size=64" width="48" height="48" alt="Photo GitHub d'Oussama" align="middle"></a>&nbsp; <a href="https://github.com/atkoussama"><strong>Oussama Ait Elkabir</strong></a>
+
+<a href="https://github.com/Akram-Alm"><img src="https://github.com/Akram-Alm.png?size=64" width="48" height="48" alt="Photo GitHub d'Akram" align="middle"></a>&nbsp; <a href="https://github.com/Akram-Alm"><strong>Akram AL OUMAMI</strong></a>
+
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
+
+<a id="remerciements"></a>
+
+## Remerciements
+
+- L'application est **importée et adaptée** du dépôt public
+  [spring-petclinic/spring-petclinic-microservices](https://github.com/spring-petclinic/spring-petclinic-microservices)
+  (licence [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)). Merci à ses auteurs : notre contribution
+  porte sur la sécurisation et l'automatisation décrites ci-dessus.
+
+<p align="right">(<a href="#haut">retour en haut</a>)</p>
